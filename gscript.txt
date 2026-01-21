@@ -1,0 +1,588 @@
+/**
+ * Payment Reminder Email System for Google Sheets
+ * Sends payment reminders every 72 hours for pending invoices with CC support
+ * Includes multiple PDF attachments and dynamic email templates based on overdue days
+ */
+
+// Script Properties Keys for tracking
+const EMAIL_SENT_KEY = 'PAYMENT_EMAILS_SENT';
+
+/**
+ * Get emails sent history
+ * Format: { "invoice_XXX": { lastSent: ISO_DATE, count: number } }
+ */
+function getEmailsSent() {
+  const props = PropertiesService.getScriptProperties();
+  const sent = props.getProperty(EMAIL_SENT_KEY);
+  return sent ? JSON.parse(sent) : {};
+}
+
+/**
+ * Save emails sent to script properties
+ */
+function saveEmailsSent(emailsSent) {
+  const props = PropertiesService.getScriptProperties();
+  props.setProperty(EMAIL_SENT_KEY, JSON.stringify(emailsSent));
+}
+
+/**
+ * Check if it's time to send another reminder (every 72 hours)
+ */
+function shouldSendReminder(lastSentDate) {
+  if (!lastSentDate) return true; // First reminder
+  
+  const now = new Date();
+  const lastSent = new Date(lastSentDate);
+  const hoursSinceLastEmail = (now - lastSent) / (1000 * 60 * 60);
+  
+  return hoursSinceLastEmail >= 72;
+}
+
+/**
+ * Calculate days overdue from due date
+ * Returns positive number if overdue, negative if not yet due
+ */
+function getDaysOverdue(dueDate) {
+  const now = new Date();
+  now.setHours(0, 0, 0, 0);
+  
+  const due = new Date(dueDate);
+  due.setHours(0, 0, 0, 0);
+  
+  const diffTime = now - due;
+  const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+  
+  return diffDays;
+}
+
+/**
+ * Extract Google Drive file ID from various Drive URL formats
+ */
+function extractDriveFileId(url) {
+  if (!url || typeof url !== 'string') return null;
+  
+  const patterns = [
+    /\/file\/d\/([a-zA-Z0-9_-]+)/,           // drive.google.com/file/d/FILE_ID
+    /id=([a-zA-Z0-9_-]+)/,                    // drive.google.com/open?id=FILE_ID
+    /\/d\/([a-zA-Z0-9_-]+)/,                  // docs.google.com/document/d/FILE_ID
+    /^([a-zA-Z0-9_-]{25,})$/                  // Just the file ID itself
+  ];
+  
+  for (const pattern of patterns) {
+    const match = url.match(pattern);
+    if (match && match[1]) {
+      return match[1];
+    }
+  }
+  
+  return null;
+}
+
+/**
+ * Get PDF file from Google Drive and return as blob
+ */
+function getPdfFromDrive(driveLink) {
+  if (!driveLink || String(driveLink).trim() === '') {
+    return null;
+  }
+  
+  try {
+    const fileId = extractDriveFileId(String(driveLink).trim());
+    
+    if (!fileId) {
+      Logger.log(`   ⚠️ Could not extract file ID from: ${driveLink}`);
+      return null;
+    }
+    
+    Logger.log(`   🔍 Extracted file ID: ${fileId}`);
+    
+    const file = DriveApp.getFileById(fileId);
+    const mimeType = file.getMimeType();
+    
+    Logger.log(`   📄 File name: ${file.getName()}`);
+    Logger.log(`   📋 MIME type: ${mimeType}`);
+    
+    // If it's a Google Doc/Sheet/Slides, export as PDF
+    if (mimeType === 'application/vnd.google-apps.document') {
+      return file.getAs('application/pdf');
+    } else if (mimeType === 'application/vnd.google-apps.spreadsheet') {
+      return file.getAs('application/pdf');
+    } else if (mimeType === 'application/vnd.google-apps.presentation') {
+      return file.getAs('application/pdf');
+    } else if (mimeType === 'application/pdf') {
+      return file.getBlob();
+    } else {
+      Logger.log(`   ⚠️ Unsupported file type: ${mimeType}`);
+      return null;
+    }
+    
+  } catch (err) {
+    Logger.log(`   ❌ Error fetching PDF from Drive: ${err}`);
+    return null;
+  }
+}
+
+/**
+ * Get all PDF files from multiple Drive links (comma-separated)
+ * Returns array of blobs
+ */
+function getAllPdfsFromDrive(pdfLinksStr) {
+  if (!pdfLinksStr || String(pdfLinksStr).trim() === '') {
+    return [];
+  }
+  
+  const pdfBlobs = [];
+  
+  // Split by comma to handle multiple links
+  const links = String(pdfLinksStr)
+    .split(',')
+    .map(link => link.trim())
+    .filter(link => link !== '');
+  
+  Logger.log(`   📎 Found ${links.length} PDF link(s) to process`);
+  
+  links.forEach((link, index) => {
+    Logger.log(`   📎 Processing PDF #${index + 1}: ${link}`);
+    const blob = getPdfFromDrive(link);
+    if (blob) {
+      pdfBlobs.push(blob);
+    }
+  });
+  
+  return pdfBlobs;
+}
+/**
+ * Main function to check and send payment reminders
+ */
+function sendPaymentReminders() {
+  Logger.log(`\n🚀 Starting Payment Reminder Check - ${new Date().toISOString()}\n`);
+  
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getActiveSheet();
+  
+  // Get all data from sheet
+  const data = sheet.getDataRange().getValues();
+  const headers = data[0];
+  
+  // Find column indexes (handling spaces in header names)
+  const colIndexes = {
+    clientName: headers.indexOf('Client Name'),
+    invoiceNo: headers.indexOf('Invoice No'),
+    invoiceDate: headers.indexOf('Invoice Date'),
+    dueDate: headers.indexOf('Due Date'),
+    pendingAmount: headers.indexOf('Pending Amount'),
+    status: headers.indexOf('Status'),
+    email: headers.indexOf('email'),
+    cc: headers.indexOf('CC'),
+    pdf: headers.indexOf('Pdf')  // PDF column (supports multiple links)
+  };
+  
+  // Validate all required columns exist (cc and pdf are optional)
+  const requiredCols = ['clientName', 'invoiceNo', 'invoiceDate', 'dueDate', 'pendingAmount', 'status', 'email'];
+  const missingCols = requiredCols.filter(key => colIndexes[key] === -1);
+  if (missingCols.length > 0) {
+    Logger.log(`❌ Missing columns: ${missingCols.join(', ')}`);
+    return;
+  }
+  
+  // Check if optional columns exist
+  const hasCcColumn = colIndexes.cc !== -1;
+  const hasPdfColumn = colIndexes.pdf !== -1;
+  
+  if (!hasCcColumn) {
+    Logger.log(`ℹ️ CC column not found - emails will be sent without CC`);
+  }
+  if (!hasPdfColumn) {
+    Logger.log(`ℹ️ Pdf column not found - emails will be sent without PDF attachment`);
+  }
+  
+  // Get email history
+  const emailsSent = getEmailsSent();
+  
+  // Track current pending invoices
+  const currentPendingInvoices = [];
+  
+  let emailsSentNow = 0;
+  let emailsSkipped = 0;
+  
+  // Process each row (skip header)
+  for (let i = 1; i < data.length; i++) {
+    const row = data[i];
+    
+    const clientName = row[colIndexes.clientName];
+    const invoiceNo = row[colIndexes.invoiceNo];
+    const invoiceDate = row[colIndexes.invoiceDate];
+    const dueDate = row[colIndexes.dueDate];
+    const pendingAmount = row[colIndexes.pendingAmount];
+    const status = String(row[colIndexes.status]).trim().toLowerCase();
+    const email = row[colIndexes.email];
+    const cc = hasCcColumn ? row[colIndexes.cc] : '';
+    const pdfLink = hasPdfColumn ? row[colIndexes.pdf] : '';
+    
+    // Check if status is "Pending" and email exists
+    if (status === 'pending' && email && invoiceNo) {
+      const invoiceKey = `invoice_${String(invoiceNo).replace(/[^a-zA-Z0-9]/g, '_')}`;
+      currentPendingInvoices.push(invoiceKey);
+      
+      Logger.log(`\n📋 Processing: ${clientName} - ${invoiceNo}`);
+      
+      // Get email history for this invoice
+      const emailHistory = emailsSent[invoiceKey] || { lastSent: null, count: 0 };
+      
+      // Check if we should send a reminder
+      if (shouldSendReminder(emailHistory.lastSent)) {
+        // Format invoice date
+        let formattedInvoiceDate = invoiceDate;
+        if (invoiceDate instanceof Date) {
+          formattedInvoiceDate = Utilities.formatDate(invoiceDate, Session.getScriptTimeZone(), 'dd-MMM-yyyy');
+        }
+        
+        // Calculate days overdue
+        const daysOverdue = getDaysOverdue(dueDate);
+        
+        // Only send emails for overdue invoices (days 1-10 or >10)
+        if (daysOverdue < 1) {
+          Logger.log(`   ⏭️ Invoice not yet overdue - skipping email`);
+          emailsSkipped++;
+          continue;
+        }
+        
+        // Send email
+        const reminderCount = emailHistory.count + 1;
+        const emailSent = sendReminderEmail(
+          email, 
+          cc, 
+          clientName, 
+          invoiceNo, 
+          formattedInvoiceDate, 
+          pendingAmount, 
+          reminderCount,
+          pdfLink,
+          daysOverdue
+        );
+        
+        if (emailSent) {
+          emailsSent[invoiceKey] = {
+            lastSent: new Date().toISOString(),
+            count: reminderCount
+          };
+          emailsSentNow++;
+          Logger.log(`   ✅ Reminder #${reminderCount} sent successfully`);
+        }
+      } else {
+        const hoursSinceLastEmail = ((new Date() - new Date(emailHistory.lastSent)) / (1000 * 60 * 60)).toFixed(1);
+        Logger.log(`   ℹ️ Last email sent ${hoursSinceLastEmail} hours ago (waiting for 72h interval)`);
+        Logger.log(`   📊 Total emails sent: ${emailHistory.count}`);
+        emailsSkipped++;
+      }
+    }
+  }
+  
+  // Clean up: Remove invoices that are no longer pending
+  Object.keys(emailsSent).forEach(key => {
+    if (!currentPendingInvoices.includes(key)) {
+      Logger.log(`🗑️ Removing ${key} from tracking (no longer pending)`);
+      delete emailsSent[key];
+    }
+  });
+  
+  // Save email history
+  saveEmailsSent(emailsSent);
+  
+  Logger.log(`\n✅ Summary:`);
+  Logger.log(`   📤 Emails sent: ${emailsSentNow}`);
+  Logger.log(`   ⏳ Emails skipped (waiting for 72h): ${emailsSkipped}`);
+}
+
+/**
+ * Send payment reminder email with CC support and PDF attachment
+ * Different templates based on days overdue
+ */
+function sendReminderEmail(clientEmail, ccEmails, clientName, invoiceNo, invoiceDate, pendingAmount, reminderCount, pdfLink, daysOverdue) {
+  let subject, htmlBody;
+  
+  // Only send emails for overdue invoices
+  if (daysOverdue >= 1 && daysOverdue <= 10) {
+    // Days 1-10: First automated reminder
+    subject = `${reminderCount > 1 ? 'NOTICE #' + reminderCount + ': ' : 'NOTICE #1: '}Payment Overdue - Invoice ${invoiceNo}`;
+    htmlBody = `
+<div style="font-family: Arial, sans-serif; color: #333; line-height: 1.6;">
+  <p style="font-size: 16px; color: #d9534f; font-weight: bold; margin-bottom: 20px;">
+    ⚠️ This is an automated reminder regarding Invoice ${invoiceNo}, as the due date has recently passed and we haven't yet received confirmation of payment.
+  </p>
+  
+  <p style="font-size: 14px; margin-bottom: 10px;"><strong>Invoice summary</strong></p>
+  <ul style="font-size: 14px; margin-bottom: 20px;">
+    <li>Invoice number: ${invoiceNo}</li>
+    <li>Invoice date: ${invoiceDate}</li>
+    <li>Outstanding amount: ₹${formatAmount(pendingAmount)}</li>
+  </ul>
+  
+  <p style="font-size: 14px; margin-bottom: 15px;">
+    This invoice is currently pending in our system. If payment is already in progress, please feel free to disregard this message.
+  </p>
+  
+  <p style="font-size: 15px; color: #f0ad4e; font-weight: bold; margin-bottom: 15px;">
+    Kindly process the payment within the next 10 days, or let us know if you require any assistance, clarification, or a short extension.
+  </p>
+  
+  <p style="font-size: 14px; margin-bottom: 15px;">
+    If the balance remains unresolved beyond this period, the project account may be temporarily placed on hold until payment is received.
+  </p>
+  
+  <p style="font-size: 14px; margin-bottom: 15px;">
+    If payment has already been completed, kindly share the transaction details so we can update our records. Should you need any clarification or assistance, we're happy to help.
+  </p>
+  
+  <p style="font-size: 14px; margin-top: 25px;">
+    Thank you for your continued partnership.
+  </p>
+  
+  <p style="font-size: 14px; margin-top: 15px;">
+    Warm regards,<br>
+    <strong>Varun Shetty</strong><br>
+    Operations
+  </p>
+</div>`;
+    
+  } else if (daysOverdue > 15) {
+    // After 10 days: Final notice
+    subject = `FINAL NOTICE: Payment Required - Invoice ${invoiceNo} | Account Review Needed`;
+    
+    htmlBody = `
+<div style="font-family: Arial, sans-serif; color: #333; line-height: 1.6;">
+  <p style="font-size: 17px; color: #d9534f; font-weight: bold; margin-bottom: 20px;">
+    🚨 Your account requires immediate attention due to overdue payment.
+  </p>
+  
+  <p style="font-size: 14px; margin-bottom: 20px;">
+    Hi ${clientName} Team,
+  </p>
+  
+  <p style="font-size: 14px; margin-bottom: 15px;">
+    This is an automated follow-up regarding Invoice ${invoiceNo}, which remains unpaid despite previous reminders.
+  </p>
+  
+  <p style="font-size: 14px; margin-bottom: 10px;"><strong>Invoice summary</strong></p>
+  <ul style="font-size: 14px; margin-bottom: 20px;">
+    <li>Invoice number: ${invoiceNo}</li>
+    <li>Invoice date: ${invoiceDate}</li>
+    <li>Outstanding amount: ₹${formatAmount(pendingAmount)}</li>
+  </ul>
+  
+  <p style="font-size: 16px; color: #d9534f; font-weight: bold; margin-bottom: 15px;">
+    ⚠️ Immediate action required
+  </p>
+  
+  <p style="font-size: 14px; margin-bottom: 15px;">
+    We have attempted to reach you ${reminderCount} time${reminderCount > 1 ? 's' : ''} regarding this outstanding payment.
+  </p>
+  
+  <p style="font-size: 15px; color: #f0ad4e; font-weight: bold; margin-bottom: 15px;">
+    At this stage, the project account may remain limited until the outstanding balance is resolved.<br>
+    Once payment is recorded, everything will continue as usual.
+  </p>
+  
+  <p style="font-size: 14px; margin-bottom: 15px;">
+    If payment has already been completed, kindly share the transaction details so we can update our records. Should you need any clarification or assistance, we're happy to help.
+  </p>
+  
+  <p style="font-size: 14px; margin-top: 25px;">
+    We value your business and hope to resolve this matter promptly.
+  </p>
+  
+  <p style="font-size: 14px; margin-top: 15px;">
+    Best regards,<br>
+    <strong>Varun Shetty</strong><br>
+    Operations
+  </p>
+</div>`;
+    
+  } else {
+    // Before due date - don't send any email
+    Logger.log(`   ⏭️ Skipping email - invoice not yet due (${daysOverdue} days)`);
+    return false;
+  }
+
+  try {
+    // Prepare email options
+    const emailOptions = {
+      to: clientEmail,
+      subject: subject,
+      htmlBody: htmlBody
+    };
+    
+    // Add CC if provided
+    if (ccEmails && String(ccEmails).trim() !== '') {
+      const ccList = String(ccEmails)
+        .split(',')
+        .map(email => email.trim())
+        .filter(email => email !== '')
+        .join(',');
+      
+      if (ccList) {
+        emailOptions.cc = ccList;
+      }
+    }
+    
+    // Add PDF attachments if provided (supports multiple PDFs)
+    if (pdfLink && String(pdfLink).trim() !== '') {
+      Logger.log(`   📎 Fetching PDF(s) from Drive...`);
+      const pdfBlobs = getAllPdfsFromDrive(pdfLink);
+      
+      if (pdfBlobs.length > 0) {
+        // Set proper filenames for attachments
+        pdfBlobs.forEach((blob, index) => {
+          if (pdfBlobs.length === 1) {
+            blob.setName(`Invoice_${invoiceNo}.pdf`);
+          } else {
+            blob.setName(`Invoice_${invoiceNo}_Doc${index + 1}.pdf`);
+          }
+        });
+        emailOptions.attachments = pdfBlobs;
+        Logger.log(`   ✅ ${pdfBlobs.length} PDF(s) attached`);
+      } else {
+        Logger.log(`   ⚠️ Could not attach any PDFs - continuing without attachments`);
+      }
+    }
+    
+    // Log email details
+    let logMsg = `   📧 Email sent to ${clientEmail}`;
+    if (daysOverdue >= 1 && daysOverdue <= 10) {
+      logMsg += ` [OVERDUE NOTICE - ${daysOverdue} days]`;
+    } else if (daysOverdue > 10) {
+      logMsg += ` [SUSPENSION NOTICE - ${daysOverdue} days]`;
+    }
+    if (emailOptions.cc) {
+      logMsg += ` (CC: ${emailOptions.cc})`;
+    }
+    if (emailOptions.attachments) {
+      logMsg += ` with ${emailOptions.attachments.length} PDF(s)`;
+    }
+    Logger.log(logMsg);
+    
+    MailApp.sendEmail(emailOptions);
+    return true;
+  } catch (err) {
+    Logger.log(`   ❌ Failed to send email to ${clientEmail}: ${err}`);
+    return false;
+  }
+}
+
+/**
+ * Format amount with commas
+ */
+function formatAmount(amount) {
+  if (typeof amount === 'number') {
+    return amount.toLocaleString('en-IN');
+  }
+  return amount;
+}
+
+/**
+ * Set up time-based trigger to run every 12 hours
+ */
+function setupTrigger() {
+  // Delete existing triggers first
+  const triggers = ScriptApp.getProjectTriggers();
+  triggers.forEach(trigger => {
+    if (trigger.getHandlerFunction() === 'sendPaymentReminders') {
+      ScriptApp.deleteTrigger(trigger);
+    }
+  });
+  
+  // Create new trigger - runs every 12 hours
+  ScriptApp.newTrigger('sendPaymentReminders')
+    .timeBased()
+    .everyHours(12)
+    .create();
+  
+  Logger.log('✅ Trigger created: sendPaymentReminders() runs every 12 hours');
+}
+
+/**
+ * Reset all tracking (use carefully)
+ */
+function resetEmailTracking() {
+  const props = PropertiesService.getScriptProperties();
+  props.deleteProperty(EMAIL_SENT_KEY);
+  Logger.log('🔄 Email tracking reset complete');
+}
+
+/**
+ * Debug: View current tracking data
+ */
+function debugTrackingData() {
+  const emailsSent = getEmailsSent();
+  
+  Logger.log('\n📊 CURRENT TRACKING DATA\n');
+  Logger.log('Emails Sent:');
+  Logger.log(JSON.stringify(emailsSent, null, 2));
+}
+
+/**
+ * Test function - send reminder for first pending row only
+ */
+function testSendReminder() {
+  Logger.log(`\n🧪 TEST MODE - Sending reminder for first pending row only\n`);
+  
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getActiveSheet();
+  
+  const data = sheet.getDataRange().getValues();
+  const headers = data[0];
+  
+  const colIndexes = {
+    clientName: headers.indexOf('Client Name'),
+    invoiceNo: headers.indexOf('Invoice No'),
+    invoiceDate: headers.indexOf('Invoice Date'),
+    dueDate: headers.indexOf('Due Date'),
+    pendingAmount: headers.indexOf('Pending Amount'),
+    status: headers.indexOf('Status'),
+    email: headers.indexOf('email'),
+    cc: headers.indexOf('cc'),
+    pdf: headers.indexOf('Pdf')
+  };
+  
+  const hasCcColumn = colIndexes.cc !== -1;
+  const hasPdfColumn = colIndexes.pdf !== -1;
+  
+  // Find first pending row
+  for (let i = 1; i < data.length; i++) {
+    const row = data[i];
+    const status = String(row[colIndexes.status]).trim().toLowerCase();
+    
+    if (status === 'pending' && row[colIndexes.email]) {
+      const clientName = row[colIndexes.clientName];
+      const invoiceNo = row[colIndexes.invoiceNo];
+      const invoiceDate = row[colIndexes.invoiceDate];
+      const dueDate = row[colIndexes.dueDate];
+      const pendingAmount = row[colIndexes.pendingAmount];
+      const email = row[colIndexes.email];
+      const cc = hasCcColumn ? row[colIndexes.cc] : '';
+      const pdfLink = hasPdfColumn ? row[colIndexes.pdf] : '';
+      
+      let formattedInvoiceDate = invoiceDate;
+      if (invoiceDate instanceof Date) {
+        formattedInvoiceDate = Utilities.formatDate(invoiceDate, Session.getScriptTimeZone(), 'dd-MMM-yyyy');
+      }
+      
+      const daysOverdue = getDaysOverdue(dueDate);
+      
+      Logger.log(`📧 Sending test email to: ${email}`);
+      if (cc) {
+        Logger.log(`   CC: ${cc}`);
+      }
+      if (pdfLink) {
+        Logger.log(`   PDF: ${pdfLink}`);
+      }
+      Logger.log(`   Days overdue: ${daysOverdue}`);
+      
+      sendReminderEmail(email, cc, clientName, invoiceNo, formattedInvoiceDate, pendingAmount, 1, pdfLink, daysOverdue);
+      Logger.log(`✅ Test complete`);
+      return;
+    }
+  }
+  
+  Logger.log(`❌ No pending rows found for testing`);
+}
